@@ -2,6 +2,11 @@
 
 import type { ICategorizer, SemanticChange, ChangeCategory } from '../types.js';
 
+/** Returns a human-friendly label for a category */
+export function categoryLabel(cat: ChangeCategory): string {
+  return cat.charAt(0).toUpperCase() + cat.slice(1);
+}
+
 export class Categorizer implements ICategorizer {
   categorize(change: Omit<SemanticChange, 'category'>): ChangeCategory {
     const { changeType, isExported } = change;
