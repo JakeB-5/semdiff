@@ -21,7 +21,7 @@ export class TerminalFormatter implements IFormatter {
     }
 
     lines.push('');
-    lines.push(this.formatSummary(report.summary));
+    lines.push(this.formatSummary(report, options));
 
     return lines.join('\n');
   }
@@ -34,8 +34,10 @@ export class TerminalFormatter implements IFormatter {
       ? file.changes.filter(c => options.filter!.includes(c.category))
       : file.changes;
 
-    if (!file.hasSemanticChanges || changes.length === 0) {
+    if (!file.hasSemanticChanges) {
       lines.push(chalk.gray('  [style] No semantic changes (formatting only)'));
+    } else if (changes.length === 0) {
+      lines.push(chalk.gray('  No changes matching filter'));
     } else {
       for (const change of changes) {
         const color = CATEGORY_COLORS[change.category];
@@ -47,8 +49,9 @@ export class TerminalFormatter implements IFormatter {
     return lines.join('\n');
   }
 
-  private formatSummary(summary: Record<ChangeCategory, number>): string {
+  private formatSummary(report: DiffReport, options?: FormatOptions): string {
     const parts: string[] = [];
+    const summary = this.computeFilteredSummary(report, options);
 
     const categories: ChangeCategory[] = ['breaking', 'feature', 'refactor', 'style', 'fix'];
     for (const cat of categories) {
@@ -59,6 +62,19 @@ export class TerminalFormatter implements IFormatter {
       }
     }
 
-    return `Summary: ${parts.join(chalk.white(' | '))}`;
+    return `Summary: ${parts.length > 0 ? parts.join(chalk.white(' | ')) : chalk.gray('no changes')}`;
+  }
+
+  private computeFilteredSummary(report: DiffReport, options?: FormatOptions): Record<ChangeCategory, number> {
+    if (!options?.filter) return report.summary;
+    const summary: Record<ChangeCategory, number> = { breaking: 0, feature: 0, refactor: 0, style: 0, fix: 0 };
+    for (const file of report.files) {
+      for (const change of file.changes) {
+        if (options.filter.includes(change.category)) {
+          summary[change.category]++;
+        }
+      }
+    }
+    return summary;
   }
 }

@@ -1,4 +1,4 @@
-import type { IFormatter, DiffReport, FormatOptions, FileAnalysis } from '../types.js';
+import type { IFormatter, DiffReport, FormatOptions, FileAnalysis, ChangeCategory } from '../types.js';
 
 export class JsonFormatter implements IFormatter {
   format(report: DiffReport, options?: FormatOptions): string {
@@ -19,6 +19,22 @@ export class JsonFormatter implements IFormatter {
         };
       });
 
-    return { ...report, files };
+    const summary = options.filter
+      ? this.computeFilteredSummary(report, options.filter)
+      : report.summary;
+
+    return { ...report, files, summary };
+  }
+
+  private computeFilteredSummary(report: DiffReport, filter: ChangeCategory[]): Record<ChangeCategory, number> {
+    const summary: Record<ChangeCategory, number> = { breaking: 0, feature: 0, refactor: 0, style: 0, fix: 0 };
+    for (const file of report.files) {
+      for (const change of file.changes) {
+        if (filter.includes(change.category)) {
+          summary[change.category]++;
+        }
+      }
+    }
+    return summary;
   }
 }

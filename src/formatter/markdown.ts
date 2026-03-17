@@ -29,7 +29,7 @@ export class MarkdownFormatter implements IFormatter {
 
     lines.push('## Summary');
     lines.push('');
-    lines.push(this.formatSummary(report.summary));
+    lines.push(this.formatSummary(report, options));
 
     return lines.join('\n');
   }
@@ -43,8 +43,13 @@ export class MarkdownFormatter implements IFormatter {
       ? file.changes.filter(c => options.filter!.includes(c.category))
       : file.changes;
 
-    if (changes.length === 0) {
+    if (!file.hasSemanticChanges) {
       lines.push('_No semantic changes (formatting only)_');
+      return lines.join('\n');
+    }
+
+    if (changes.length === 0) {
+      lines.push('_No changes matching filter_');
       return lines.join('\n');
     }
 
@@ -61,11 +66,12 @@ export class MarkdownFormatter implements IFormatter {
     return lines.join('\n');
   }
 
-  private formatSummary(summary: Record<ChangeCategory, number>): string {
+  private formatSummary(report: DiffReport, options?: FormatOptions): string {
     const lines: string[] = [];
     lines.push('| Category | Count |');
     lines.push('|----------|-------|');
 
+    const summary = this.computeFilteredSummary(report, options);
     const categories: ChangeCategory[] = ['breaking', 'feature', 'refactor', 'style', 'fix'];
     let total = 0;
 
@@ -79,5 +85,18 @@ export class MarkdownFormatter implements IFormatter {
     lines.push(`| **Total** | **${total}** |`);
 
     return lines.join('\n');
+  }
+
+  private computeFilteredSummary(report: DiffReport, options?: FormatOptions): Record<ChangeCategory, number> {
+    if (!options?.filter) return report.summary;
+    const summary: Record<ChangeCategory, number> = { breaking: 0, feature: 0, refactor: 0, style: 0, fix: 0 };
+    for (const file of report.files) {
+      for (const change of file.changes) {
+        if (options.filter.includes(change.category)) {
+          summary[change.category]++;
+        }
+      }
+    }
+    return summary;
   }
 }
