@@ -75,9 +75,20 @@ export class Parser implements IParser {
     try {
       const tree = parser.parse(source);
       return extractNodes(tree.rootNode, language, source);
-    } catch {
-      // Handle syntax errors gracefully — return empty array
-      return [];
+    } catch (err: unknown) {
+      // Only swallow known Tree-sitter parse/syntax errors.
+      // Re-throw unexpected failures (WASM crashes, OOM, etc.) so they
+      // surface instead of silently returning an empty result.
+      const msg = err instanceof Error ? err.message : String(err);
+      const isParseError =
+        msg.includes('parse') ||
+        msg.includes('syntax') ||
+        msg.includes('unexpected') ||
+        msg.includes('SyntaxError');
+      if (isParseError) {
+        return [];
+      }
+      throw err;
     }
   }
 

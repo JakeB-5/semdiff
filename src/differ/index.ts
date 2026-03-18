@@ -27,18 +27,37 @@ function textSimilarity(a: string, b: string): number {
   const na = normalizeWhitespace(a);
   const nb = normalizeWhitespace(b);
   if (na === nb) return 1;
-  const longer = Math.max(na.length, nb.length);
-  if (longer === 0) return 1;
-  // simple character overlap heuristic
-  const shorter = Math.min(na.length, nb.length);
-  let matches = 0;
-  for (let i = 0; i < shorter; i++) {
-    if (na[i] === nb[i]) matches++;
+  const la = na.length;
+  const lb = nb.length;
+  if (la === 0 && lb === 0) return 1;
+  if (la === 0 || lb === 0) return 0;
+  // Levenshtein distance — capped at 1000 chars each to stay O(n*m) bounded
+  const A = la > 1000 ? na.slice(0, 1000) : na;
+  const B = lb > 1000 ? nb.slice(0, 1000) : nb;
+  const rows = A.length + 1;
+  const cols = B.length + 1;
+  const dp: number[] = Array(cols).fill(0);
+  for (let j = 0; j < cols; j++) dp[j] = j;
+  for (let i = 1; i < rows; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j < cols; j++) {
+      const temp = dp[j];
+      dp[j] = A[i - 1] === B[j - 1]
+        ? prev
+        : 1 + Math.min(prev, dp[j], dp[j - 1]);
+      prev = temp;
+    }
   }
-  return matches / longer;
+  const distance = dp[B.length];
+  return 1 - distance / Math.max(A.length, B.length);
 }
 
-function isExported(node: ASTNode): boolean {
+function isExported(node: ASTNode, language?: SupportedLanguage): boolean {
+  if (language === 'python') {
+    // Python convention: symbols not prefixed with '_' are considered public/exported
+    return !node.name.startsWith('_');
+  }
   return node.text.trimStart().startsWith('export');
 }
 
@@ -97,6 +116,23 @@ function paramName(param: string, language: SupportedLanguage): string {
   return m ? m[1] : stripped;
 }
 
+// Get the type annotation of a parameter (TS: after ':', before '=' or end)
+function paramType(param: string, language: SupportedLanguage): string {
+  if (language === 'python') {
+    // "user_id: int" → "int"
+    const m = param.match(/\w+\s*:\s*(.+)/);
+    return m ? m[1].trim() : '';
+  }
+  // TS: "x: number = 0" → "number", "ctx: Foo<Bar>" → "Foo<Bar>"
+  const stripped = param.replace(/^\.\.\./, '').trim();
+  const colonIdx = stripped.indexOf(':');
+  if (colonIdx === -1) return '';
+  const afterColon = stripped.slice(colonIdx + 1);
+  // Strip default value after '='
+  const eqIdx = afterColon.indexOf('=');
+  return (eqIdx === -1 ? afterColon : afterColon.slice(0, eqIdx)).trim();
+}
+
 // Extract return type from function text (TS only)
 function extractReturnType(text: string): string {
   // Look for ): ReturnType pattern
@@ -121,23 +157,42 @@ function compareParams(
   const beforeNames = beforeParams.map(p => paramName(p, language));
   const afterNames = afterParams.map(p => paramName(p, language));
 
-  // Detect renames: same position, different name, similar count
-  const maxLen = Math.max(beforeNames.length, afterNames.length);
-  const matched = new Set<number>();
+  // Step A: Detect renames FIRST (same position, different name)
+  // Track which before/after indices are consumed by a rename
+  const renamedBeforeIdx = new Set<number>();
+  const renamedAfterIdx = new Set<number>();
 
   for (let i = 0; i < beforeNames.length; i++) {
-    if (afterNames.includes(beforeNames[i])) {
-      matched.add(i);
+    if (afterNames.includes(beforeNames[i])) continue; // still present — not a rename
+    const afterAtIdx = afterNames[i];
+    if (afterAtIdx !== undefined && !beforeNames.includes(afterAtIdx)) {
+      // Same position, different name — treat as rename
+      renamedBeforeIdx.add(i);
+      renamedAfterIdx.add(i);
+      const partial: Omit<SemanticChange, 'category'> = {
+        changeType: 'renameParam',
+        symbolName,
+        description: `Renamed parameter '${beforeNames[i]}' to '${afterAtIdx}' in '${symbolName}'`,
+        location,
+        oldName: beforeNames[i],
+        isExported: exported,
+      };
+      changes.push({ ...partial, category: categorizer.categorize(partial) });
     }
   }
 
-  // Added params
-  for (const name of afterNames) {
-    if (!beforeNames.includes(name)) {
+  // Step B: changeParamType — same name present in both, but type differs
+  for (let i = 0; i < beforeNames.length; i++) {
+    const name = beforeNames[i];
+    const afterIdx = afterNames.indexOf(name);
+    if (afterIdx === -1) continue; // not in after — handled below
+    const bType = paramType(beforeParams[i], language);
+    const aType = paramType(afterParams[afterIdx], language);
+    if (bType && aType && bType !== aType) {
       const partial: Omit<SemanticChange, 'category'> = {
-        changeType: 'addParam',
+        changeType: 'changeParamType',
         symbolName,
-        description: `Added parameter '${name}' to '${symbolName}'`,
+        description: `Parameter '${name}' type changed from '${bType}' to '${aType}' in '${symbolName}'`,
         location,
         isExported: exported,
       };
@@ -145,33 +200,33 @@ function compareParams(
     }
   }
 
-  // Removed params
-  for (const name of beforeNames) {
-    if (!afterNames.includes(name)) {
-      // check if it was renamed: look for a param at the same index in after that is new
-      const idx = beforeNames.indexOf(name);
-      const afterAtIdx = afterNames[idx];
-      if (afterAtIdx && !beforeNames.includes(afterAtIdx)) {
-        // rename
-        const partial: Omit<SemanticChange, 'category'> = {
-          changeType: 'renameParam',
-          symbolName,
-          description: `Renamed parameter '${name}' to '${afterAtIdx}' in '${symbolName}'`,
-          location,
-          oldName: name,
-          isExported: exported,
-        };
-        changes.push({ ...partial, category: categorizer.categorize(partial) });
-      } else {
-        const partial: Omit<SemanticChange, 'category'> = {
-          changeType: 'removeParam',
-          symbolName,
-          description: `Removed parameter '${name}' from '${symbolName}'`,
-          location,
-          isExported: exported,
-        };
-        changes.push({ ...partial, category: categorizer.categorize(partial) });
-      }
+  // Step C: Added params (in after but not in before, and not a rename target)
+  for (let i = 0; i < afterNames.length; i++) {
+    if (renamedAfterIdx.has(i)) continue;
+    if (!beforeNames.includes(afterNames[i])) {
+      const partial: Omit<SemanticChange, 'category'> = {
+        changeType: 'addParam',
+        symbolName,
+        description: `Added parameter '${afterNames[i]}' to '${symbolName}'`,
+        location,
+        isExported: exported,
+      };
+      changes.push({ ...partial, category: categorizer.categorize(partial) });
+    }
+  }
+
+  // Step D: Removed params (in before but not in after, and not a rename source)
+  for (let i = 0; i < beforeNames.length; i++) {
+    if (renamedBeforeIdx.has(i)) continue;
+    if (!afterNames.includes(beforeNames[i])) {
+      const partial: Omit<SemanticChange, 'category'> = {
+        changeType: 'removeParam',
+        symbolName,
+        description: `Removed parameter '${beforeNames[i]}' from '${symbolName}'`,
+        location,
+        isExported: exported,
+      };
+      changes.push({ ...partial, category: categorizer.categorize(partial) });
     }
   }
 
@@ -194,24 +249,30 @@ function compareParams(
   return changes;
 }
 
-// Compare class children (methods)
+// Compare class/interface/type children
 function compareChildren(
   beforeChildren: ASTNode[],
   afterChildren: ASTNode[],
   parentName: string,
   parentExported: boolean,
   categorizer: Categorizer,
+  parentType: string = 'class',
+  language: SupportedLanguage = 'typescript',
 ): SemanticChange[] {
   const changes: SemanticChange[] = [];
+  const isInterface = parentType === 'interface' || parentType === 'type';
   const beforeMap = new Map(beforeChildren.map(c => [c.name, c]));
   const afterMap = new Map(afterChildren.map(c => [c.name, c]));
 
   for (const [name, bChild] of beforeMap) {
     if (!afterMap.has(name)) {
+      const changeType = isInterface ? 'removeProperty' : 'removeMethod';
+      const label = isInterface ? 'property' : 'method';
+      const containerLabel = isInterface ? 'interface' : 'class';
       const partial: Omit<SemanticChange, 'category'> = {
-        changeType: 'removeMethod',
+        changeType,
         symbolName: name,
-        description: `Removed method '${name}' from class '${parentName}'`,
+        description: `Removed ${label} '${name}' from ${containerLabel} '${parentName}'`,
         location: bChild.startPosition,
         isExported: parentExported,
       };
@@ -221,10 +282,13 @@ function compareChildren(
 
   for (const [name, aChild] of afterMap) {
     if (!beforeMap.has(name)) {
+      const changeType = isInterface ? 'addProperty' : 'addMethod';
+      const label = isInterface ? 'property' : 'method';
+      const containerLabel = isInterface ? 'interface' : 'class';
       const partial: Omit<SemanticChange, 'category'> = {
-        changeType: 'addMethod',
+        changeType,
         symbolName: name,
-        description: `Added method '${name}' to class '${parentName}'`,
+        description: `Added ${label} '${name}' to ${containerLabel} '${parentName}'`,
         location: aChild.startPosition,
         isExported: parentExported,
       };
@@ -233,15 +297,52 @@ function compareChildren(
       const bChild = beforeMap.get(name)!;
       const aChild2 = afterMap.get(name)!;
       if (normalizeWhitespace(bChild.text) !== normalizeWhitespace(aChild2.text)) {
-        // method body changed — treat as bodyChange on the method
-        const partial: Omit<SemanticChange, 'category'> = {
-          changeType: 'bodyChange',
-          symbolName: `${parentName}.${name}`,
-          description: `Method '${name}' body changed in class '${parentName}'`,
-          location: aChild2.startPosition,
-          isExported: parentExported,
-        };
-        changes.push({ ...partial, category: categorizer.categorize(partial) });
+        if (isInterface) {
+          // Check if type changed
+          const bType = extractVariableType(bChild.text, 'typescript');
+          const aType = extractVariableType(aChild2.text, 'typescript');
+          if (bType && aType && bType !== aType) {
+            const partial: Omit<SemanticChange, 'category'> = {
+              changeType: 'changePropertyType',
+              symbolName: name,
+              description: `Property '${name}' type changed from '${bType}' to '${aType}' in interface '${parentName}'`,
+              location: aChild2.startPosition,
+              isExported: parentExported,
+            };
+            changes.push({ ...partial, category: categorizer.categorize(partial) });
+          } else {
+            const partial: Omit<SemanticChange, 'category'> = {
+              changeType: 'changePropertyType',
+              symbolName: name,
+              description: `Property '${name}' changed in interface '${parentName}'`,
+              location: aChild2.startPosition,
+              isExported: parentExported,
+            };
+            changes.push({ ...partial, category: categorizer.categorize(partial) });
+          }
+        } else {
+          // For class methods: check param changes first, then body change
+          const paramChanges = compareParams(
+            bChild.text, aChild2.text, language,
+            name, parentExported, aChild2.startPosition,
+            categorizer,
+          );
+          changes.push(...paramChanges);
+
+          // Also emit bodyChange if body differs beyond params
+          const bBody = stripFunctionSignature(bChild.text, language);
+          const aBody = stripFunctionSignature(aChild2.text, language);
+          if (normalizeWhitespace(bBody) !== normalizeWhitespace(aBody)) {
+            const partial: Omit<SemanticChange, 'category'> = {
+              changeType: 'bodyChange',
+              symbolName: name,
+              description: `Method '${name}' body changed in class '${parentName}'`,
+              location: aChild2.startPosition,
+              isExported: parentExported,
+            };
+            changes.push({ ...partial, category: categorizer.categorize(partial) });
+          }
+        }
       }
     }
   }
@@ -302,7 +403,7 @@ export class Differ implements IDiffer {
               description: `Renamed '${bNode.name}' to '${aNode.name}'`,
               location: aNode.startPosition,
               oldName: bNode.name,
-              isExported: isExported(aNode),
+              isExported: isExported(aNode, language),
             };
             changes.push({ ...partial, category: this.categorizer.categorize(partial) });
             break;
@@ -316,7 +417,7 @@ export class Differ implements IDiffer {
             symbolName: bNode.name,
             description: `Removed ${bNode.type} '${bNode.name}'`,
             location: bNode.startPosition,
-            isExported: isExported(bNode),
+            isExported: isExported(bNode, language),
           };
           changes.push({ ...partial, category: this.categorizer.categorize(partial) });
         }
@@ -332,7 +433,7 @@ export class Differ implements IDiffer {
           symbolName: aNode.name,
           description: `Added ${aNode.type} '${aNode.name}'`,
           location: aNode.startPosition,
-          isExported: isExported(aNode),
+          isExported: isExported(aNode, language),
         };
         changes.push({ ...partial, category: this.categorizer.categorize(partial) });
       }
@@ -343,12 +444,14 @@ export class Differ implements IDiffer {
       if (!afterMap.has(key)) continue;
       const aNode = afterMap.get(key)!;
 
-      // For class nodes, always compare children (methods may differ even if class text looks same)
-      if (bNode.type === 'class') {
+      // For class/interface/type nodes, always compare children
+      if (bNode.type === 'class' || bNode.type === 'interface' || bNode.type === 'type') {
         const childChanges = compareChildren(
           bNode.children, aNode.children,
-          aNode.name, isExported(aNode),
+          aNode.name, isExported(aNode, language),
           this.categorizer,
+          bNode.type,
+          language,
         );
         changes.push(...childChanges);
         continue;
@@ -366,7 +469,7 @@ export class Differ implements IDiffer {
           symbolName: aNode.name,
           description: `Formatting-only change in '${aNode.name}'`,
           location: aNode.startPosition,
-          isExported: isExported(aNode),
+          isExported: isExported(aNode, language),
         };
         changes.push({ ...partial, category: this.categorizer.categorize(partial) });
         continue;
@@ -378,7 +481,7 @@ export class Differ implements IDiffer {
       if (nodeType === 'function') {
         const paramChanges = compareParams(
           bNode.text, aNode.text, language,
-          aNode.name, isExported(aNode), aNode.startPosition,
+          aNode.name, isExported(aNode, language), aNode.startPosition,
           this.categorizer,
         );
 
@@ -393,7 +496,7 @@ export class Differ implements IDiffer {
               symbolName: aNode.name,
               description: `Body of '${aNode.name}' changed`,
               location: aNode.startPosition,
-              isExported: isExported(aNode),
+              isExported: isExported(aNode, language),
             };
             changes.push({ ...partial, category: this.categorizer.categorize(partial) });
           }
@@ -404,20 +507,10 @@ export class Differ implements IDiffer {
             symbolName: aNode.name,
             description: `Body of '${aNode.name}' changed`,
             location: aNode.startPosition,
-            isExported: isExported(aNode),
+            isExported: isExported(aNode, language),
           };
           changes.push({ ...partial, category: this.categorizer.categorize(partial) });
         }
-        continue;
-      }
-
-      if (nodeType === 'class') {
-        const childChanges = compareChildren(
-          bNode.children, aNode.children,
-          aNode.name, isExported(aNode),
-          this.categorizer,
-        );
-        changes.push(...childChanges);
         continue;
       }
 
@@ -431,7 +524,7 @@ export class Differ implements IDiffer {
             symbolName: aNode.name,
             description: `Type of variable '${aNode.name}' changed from '${bType}' to '${aType}'`,
             location: aNode.startPosition,
-            isExported: isExported(aNode),
+            isExported: isExported(aNode, language),
           };
           changes.push({ ...partial, category: this.categorizer.categorize(partial) });
         } else {
@@ -440,7 +533,7 @@ export class Differ implements IDiffer {
             symbolName: aNode.name,
             description: `Value of '${aNode.name}' changed`,
             location: aNode.startPosition,
-            isExported: isExported(aNode),
+            isExported: isExported(aNode, language),
           };
           changes.push({ ...partial, category: this.categorizer.categorize(partial) });
         }
@@ -453,7 +546,7 @@ export class Differ implements IDiffer {
         symbolName: aNode.name,
         description: `'${aNode.name}' changed`,
         location: aNode.startPosition,
-        isExported: isExported(aNode),
+        isExported: isExported(aNode, language),
       };
       changes.push({ ...partial, category: this.categorizer.categorize(partial) });
     }
@@ -469,8 +562,8 @@ function removalChangeType(nodeType: string): ChangeType {
     case 'function': return 'removeFunction';
     case 'class': return 'removeClass';
     case 'method': return 'removeMethod';
-    case 'interface': return 'removeFunction'; // treat as function removal for categorization
-    case 'type': return 'removeFunction';
+    case 'interface': return 'removeClass'; // interfaces are type-level constructs, closest match
+    case 'type': return 'removeClass';
     case 'variable': return 'removeVariable';
     case 'import': return 'removeImport';
     case 'export': return 'removeExport';
@@ -483,8 +576,8 @@ function additionChangeType(nodeType: string): ChangeType {
     case 'function': return 'addFunction';
     case 'class': return 'addClass';
     case 'method': return 'addMethod';
-    case 'interface': return 'addFunction';
-    case 'type': return 'addFunction';
+    case 'interface': return 'addClass'; // interfaces are type-level constructs, closest match
+    case 'type': return 'addClass';
     case 'variable': return 'addVariable';
     case 'import': return 'addImport';
     case 'export': return 'addExport';

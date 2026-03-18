@@ -63,14 +63,14 @@ function validateFormat(format: string): OutputFormat {
 
 function parseFilter(filter: string): ChangeCategory[] {
   const valid: ChangeCategory[] = ['breaking', 'feature', 'refactor', 'style', 'fix'];
-  const categories = filter.split(',').map(s => s.trim()) as ChangeCategory[];
-  for (const cat of categories) {
-    if (!valid.includes(cat)) {
+  const raw = filter.split(',').map(s => s.trim());
+  for (const cat of raw) {
+    if (!valid.includes(cat as ChangeCategory)) {
       console.error(`Invalid category: ${cat}. Use: ${valid.join(', ')}`);
       process.exit(2);
     }
   }
-  return categories;
+  return raw as ChangeCategory[];
 }
 
 program.parse();

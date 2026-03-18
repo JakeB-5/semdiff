@@ -5,7 +5,7 @@
   "type": "module",
   "main": "dist/index.js",
   "bin": {
-    "semdiff": "dist/index.js"
+    "semdiff": "dist/main.js"
   },
   "scripts": {
     "build": "tsup",
@@ -19,8 +19,7 @@
   },
   "dependencies": {
     "chalk": "^5.3.0",
-    "cli-table3": "^0.6.5",
-    "commander": "^12.1.0",
+"commander": "^12.1.0",
     "simple-git": "^3.27.0",
     "web-tree-sitter": "^0.24.3",
     "tree-sitter-wasms": "^0.1.12"

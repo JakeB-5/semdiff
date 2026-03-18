@@ -81,7 +81,9 @@ export class GitService implements IGitService {
       let afterContent = '';
 
       try {
-        beforeContent = await this.git.show([`${refRange.from}:${filePath}`]);
+        // For renames, fetch before-content from the old path at the from-ref
+        const beforePath = (status === 'renamed' && oldFilePath) ? oldFilePath : filePath;
+        beforeContent = await this.git.show([`${refRange.from}:${beforePath}`]);
       } catch {
         // File didn't exist before (added)
         if (status !== 'renamed') status = 'added';
